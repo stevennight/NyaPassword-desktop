@@ -3428,16 +3428,16 @@ dependencies = [
 
 [[package]]
 name = "nyapassword-desktop"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "aes-gcm",
  "arboard",
  "base64 0.22.1",
- "chrono",
  "cc",
+ "chrono",
  "gethostname",
- "hmac 0.12.1",
  "hkdf 0.12.4",
+ "hmac 0.12.1",
  "keyring",
  "log",
  "minisign",
