@@ -63,9 +63,12 @@ impl Platform for MacOs {
         sign_with_secret(&secret, challenge)
     }
 
-    fn quick_unlock_sign(&self, name: &str, challenge: &[u8]) -> Result<Vec<u8>, super::QuickError> {
-        authenticate("NyaPassword：使用 Touch ID 解锁")
-            .map_err(super::QuickError::Other)?;
+    fn quick_unlock_sign(
+        &self,
+        name: &str,
+        challenge: &[u8],
+    ) -> Result<Vec<u8>, super::QuickError> {
+        authenticate("NyaPassword：使用 Touch ID 解锁").map_err(super::QuickError::Other)?;
         let secret = self
             .load_secret(&secret_name(name))
             .map_err(super::QuickError::Other)?
