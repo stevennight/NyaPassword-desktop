@@ -21,6 +21,8 @@ mod ssh_agent;
 mod state;
 mod tray;
 mod updater;
+#[cfg(target_os = "macos")]
+mod updater_macos;
 mod verify;
 
 use std::sync::Arc;
@@ -45,10 +47,81 @@ fn native_host_origin() -> Option<String> {
     Some(args.get(i + 1).cloned().unwrap_or_default())
 }
 
+#[tauri::command]
+fn hud_status(hud: tauri::State<'_, updater::HudLaunchArgs>) -> updater::HudStatus {
+    updater::read_hud_status(&hud.status_path, &hud.from, &hud.to)
+}
+
+#[tauri::command]
+fn hud_close(app: AppHandle) {
+    app.exit(0);
+}
+
+fn run_update_hud(hud: updater::HudLaunchArgs, ctx: tauri::Context) {
+    let app = tauri::Builder::default()
+        .manage(hud)
+        .invoke_handler(tauri::generate_handler![hud_status, hud_close])
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.destroy();
+            }
+
+            let _ = tauri::WebviewWindowBuilder::new(
+                app,
+                "update-hud",
+                tauri::WebviewUrl::App("desktop.html#update-hud".into()),
+            )
+            .title("正在更新 NyaPassword")
+            .inner_size(396.0, 140.0)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .center()
+            .visible(true)
+            .shadow(true)
+            .build()?;
+
+            Ok(())
+        })
+        .build(ctx)
+        .expect("error while building the NyaPassword update HUD");
+
+    app.run(|_app, event| {
+        if let RunEvent::Exit = event {
+            updater::cleanup_hud_self();
+        }
+    });
+}
+
 pub fn run() {
+    // updater CLI modes (`--npw-version`, `--apply-macos-update`, `--stage-macos-update`, `--open-bundle`)
+    updater::maybe_handle_cli();
+
     // host mode: no window, no single-instance check, just the relay to the running app
     if let Some(origin) = native_host_origin() {
         std::process::exit(browser_bridge::run_host(&origin));
+    }
+
+    let mut ctx = tauri::generate_context!();
+    if let Some(a) = prompts::test_webview_args() {
+        for w in &mut ctx.config_mut().app.windows {
+            w.additional_browser_args = Some(a.clone());
+        }
+    }
+
+    // detached floating progress window shown while an unattended update swaps the app
+    if let Some(hud) = updater::parse_hud_args() {
+        run_update_hud(hud, ctx);
+        return;
+    }
+
+    // avoid racing an active in-place update for the single-instance lock
+    if updater::is_update_in_progress() {
+        return;
     }
 
     let app = tauri::Builder::default()
@@ -197,15 +270,7 @@ pub fn run() {
             commands::prompt_respond,
             commands::prompt_verify,
         ])
-        .build({
-            let mut ctx = tauri::generate_context!();
-            if let Some(a) = prompts::test_webview_args() {
-                for w in &mut ctx.config_mut().app.windows {
-                    w.additional_browser_args = Some(a.clone());
-                }
-            }
-            ctx
-        })
+        .build(ctx)
         .expect("error while building the NyaPassword app");
 
     app.run(|app, event| {

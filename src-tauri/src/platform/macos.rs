@@ -9,7 +9,6 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use uuid::Uuid;
 
-
 use super::{arboard_clipboard, LockCallback, Platform};
 
 pub struct MacOs;

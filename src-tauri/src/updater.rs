@@ -6,6 +6,9 @@
 //! alone cannot push a malicious build.
 //!
 //! Windows (NSIS install): download, verify, run the installer silently, quit.
+//! macOS (.app bundle): download & verify the DMG, hand off to a detached
+//! updater + floating progress HUD that mounts the DMG, backs up & atomically
+//! swaps the `.app` bundle (with automatic rollback on error), and relaunches.
 //! Elsewhere (and for the portable zip): report the new version and open the
 //! release page.
 
@@ -70,6 +73,12 @@ struct Asset {
 pub fn installer_name(version: &str) -> Option<String> {
     if cfg!(windows) && std::env::consts::ARCH == "x86_64" {
         Some(format!("NyaPassword_{version}_x64-setup.exe"))
+    } else if cfg!(target_os = "macos") {
+        match std::env::consts::ARCH {
+            "aarch64" => Some(format!("NyaPassword_{version}_macos_arm64.dmg")),
+            "x86_64" => Some(format!("NyaPassword_{version}_macos_x64.dmg")),
+            _ => None,
+        }
     } else {
         None
     }
@@ -83,18 +92,26 @@ fn install_blocker() -> Option<String> {
     if PUBKEY.is_none_or(|k| k.trim().is_empty()) {
         return Some("此版本没有内置更新签名公钥，请到发布页手动下载".into());
     }
-    if !cfg!(windows) {
-        return Some("此平台请到发布页下载新版本".into());
+    #[cfg(windows)]
+    {
+        // the NSIS installer puts its uninstaller next to the app; the portable zip has none
+        let installed = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("uninstall.exe").exists()))
+            .unwrap_or(false);
+        if !installed {
+            return Some("便携版不自动更新，请到发布页下载".into());
+        }
+        None
     }
-    // the NSIS installer puts its uninstaller next to the app; the portable zip has none
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("uninstall.exe").exists()))
-        .unwrap_or(false);
-    if !installed {
-        return Some("便携版不自动更新，请到发布页下载".into());
+    #[cfg(target_os = "macos")]
+    {
+        crate::updater_macos::install_blocker_macos()
     }
-    None
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Some("此平台请到发布页下载新版本".into())
+    }
 }
 
 fn http() -> Result<reqwest::Client, String> {
@@ -278,7 +295,7 @@ pub async fn download(version: &str, dir: &Path) -> Result<PathBuf, String> {
 
 /// Starts the downloaded installer: silent, in-place update, restart the app afterwards.
 #[cfg(windows)]
-pub fn launch_installer(path: &Path) -> Result<(), String> {
+pub fn launch_installer(path: &Path, _version: &str) -> Result<(), String> {
     std::process::Command::new(path)
         .args(["/S", "/UPDATE", "/R"])
         .spawn()
@@ -286,9 +303,153 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("无法启动安装程序：{e}"))
 }
 
-#[cfg(not(windows))]
-pub fn launch_installer(_path: &Path) -> Result<(), String> {
+#[cfg(target_os = "macos")]
+pub fn launch_installer(path: &Path, version: &str) -> Result<(), String> {
+    crate::updater_macos::launch_macos_installer(path, version)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn launch_installer(_path: &Path, _version: &str) -> Result<(), String> {
     Err("此平台不支持自动更新".into())
+}
+
+// ---------------------------------------------------------------- HUD & CLI helpers
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HudStatus {
+    pub from: String,
+    pub to: String,
+    pub progress: u8,
+    pub step: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default = "default_ok")]
+    pub ok: bool,
+}
+
+fn default_ok() -> bool {
+    true
+}
+
+#[derive(Clone, Debug)]
+pub struct HudLaunchArgs {
+    pub status_path: PathBuf,
+    pub from: String,
+    pub to: String,
+}
+
+fn clean_ver(v: &str) -> String {
+    v.trim().trim_start_matches('v').to_string()
+}
+
+/// Parses `--update-hud <status_path> [--from <from>] [--to <to>]` from process arguments.
+pub fn parse_hud_args() -> Option<HudLaunchArgs> {
+    parse_hud_args_from(&std::env::args().collect::<Vec<_>>())
+}
+
+fn parse_hud_args_from(args: &[String]) -> Option<HudLaunchArgs> {
+    let arg_value = |flag: &str| -> Option<String> {
+        let idx = args.iter().position(|a| a == flag)?;
+        args.get(idx + 1).cloned()
+    };
+    let status_path = PathBuf::from(arg_value("--update-hud")?);
+    let from = clean_ver(&arg_value("--from").unwrap_or_default());
+    let to = clean_ver(&arg_value("--to").unwrap_or_default());
+    Some(HudLaunchArgs {
+        status_path,
+        from,
+        to,
+    })
+}
+
+/// Atomically writes `status` JSON (`0644` on Unix) so the detached HUD can poll progress.
+#[cfg(any(target_os = "macos", test))]
+pub fn write_hud_status(
+    path: &Path,
+    from: &str,
+    to: &str,
+    progress: u8,
+    step: impl Into<String>,
+    done: bool,
+    ok: bool,
+) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let st = HudStatus {
+        from: clean_ver(from),
+        to: clean_ver(to),
+        progress: progress.min(100),
+        step: step.into(),
+        done,
+        ok,
+    };
+    let Ok(bytes) = serde_json::to_vec(&st) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+        }
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Reads the latest HUD progress snapshot, falling back to the initial arguments if not yet written.
+pub fn read_hud_status(path: &Path, fallback_from: &str, fallback_to: &str) -> HudStatus {
+    if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(mut st) = serde_json::from_slice::<HudStatus>(&bytes) {
+            if st.from.is_empty() {
+                st.from = clean_ver(fallback_from);
+            }
+            if st.to.is_empty() {
+                st.to = clean_ver(fallback_to);
+            }
+            return st;
+        }
+    }
+    HudStatus {
+        from: clean_ver(fallback_from),
+        to: clean_ver(fallback_to),
+        progress: 5,
+        step: "正在准备更新…".into(),
+        done: false,
+        ok: true,
+    }
+}
+
+/// Removes the staged HUD helper bundle when the HUD exits (best-effort).
+pub fn cleanup_hud_self() {
+    #[cfg(target_os = "macos")]
+    crate::updater_macos::cleanup_hud_self();
+}
+
+/// Reports whether an unattended update is currently replacing this app's files.
+pub fn is_update_in_progress() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::updater_macos::is_update_in_progress()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Handles updater-only CLI flags before Tauri initializes (exits the process when handled).
+pub fn maybe_handle_cli() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--npw-version") {
+        println!("{CURRENT}");
+        std::process::exit(0);
+    }
+    #[cfg(target_os = "macos")]
+    crate::updater_macos::maybe_handle_macos_cli(&args);
 }
 
 /// Checks the minisign signature of `SHA256SUMS` with `pubkey` (base64) and
@@ -431,5 +592,54 @@ mod tests {
                 "NyaPassword_1.2.3_x64-setup.exe"
             );
         }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(
+                installer_name("1.2.3").unwrap(),
+                "NyaPassword_1.2.3_macos_arm64.dmg"
+            );
+        }
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            assert_eq!(
+                installer_name("1.2.3").unwrap(),
+                "NyaPassword_1.2.3_macos_x64.dmg"
+            );
+        }
+    }
+
+    #[test]
+    fn hud_args_and_status_round_trip() {
+        let parsed = parse_hud_args_from(&[
+            "npw-update-hud".into(),
+            "--update-hud".into(),
+            "/tmp/npw-status.json".into(),
+            "--from".into(),
+            "v0.1.17".into(),
+            "--to".into(),
+            "v0.1.18".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.status_path, PathBuf::from("/tmp/npw-status.json"));
+        assert_eq!(parsed.from, "0.1.17");
+        assert_eq!(parsed.to, "0.1.18");
+        assert!(parse_hud_args_from(&["nyapassword-desktop".into()]).is_none());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let st_file = tmp.path().join("update-status.json");
+        write_hud_status(
+            &st_file,
+            "0.1.17",
+            "0.1.18",
+            78,
+            "正在替换应用程序…",
+            false,
+            true,
+        );
+        let st = read_hud_status(&st_file, "0.1.17", "0.1.18");
+        assert_eq!(st.from, "0.1.17");
+        assert_eq!(st.to, "0.1.18");
+        assert_eq!(st.progress, 78);
+        assert_eq!(st.step, "正在替换应用程序…");
+        assert!(!st.done);
+        assert!(st.ok);
     }
 }

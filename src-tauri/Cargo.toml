@@ -84,6 +84,9 @@ windows = { version = "0.62", features = [
 [target.'cfg(not(windows))'.dependencies]
 arboard = "3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 minisign = "0.10"
 tempfile = "3"

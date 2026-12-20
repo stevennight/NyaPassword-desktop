@@ -1305,7 +1305,7 @@ pub async fn update_install(app: AppHandle, version: String) -> CmdResult<()> {
     let path = updater::download(&version, &dir)
         .await
         .map_err(BridgeError::invalid)?;
-    updater::launch_installer(&path).map_err(BridgeError::invalid)?;
+    updater::launch_installer(&path, &version).map_err(BridgeError::invalid)?;
     log::info!("starting the installer of {version} and quitting");
     crate::quit(&app);
     Ok(())
