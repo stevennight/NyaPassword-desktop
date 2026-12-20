@@ -775,10 +775,22 @@ impl Drop for DmgMountGuard {
     }
 }
 
+fn clean_hdiutil_stderr(raw: &str) -> String {
+    let non_warn: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("hdiutil: WARNING:"))
+        .collect();
+    if !non_warn.is_empty() {
+        return non_warn.join(" ");
+    }
+    raw.trim().to_owned()
+}
+
 fn mount_dmg_readonly(dmg_path: &Path, work_dir: &Path) -> Result<DmgMountGuard, String> {
     let mnt = work_dir.join(format!("mnt-{}-{}", std::process::id(), unix_now()));
     fs::create_dir_all(&mnt).map_err(|e| format!("创建挂载目录失败：{e}"))?;
-    let out = Command::new("/usr/bin/hdiutil")
+    let mut child = Command::new("/usr/bin/hdiutil")
         .args([
             "attach",
             "-nobrowse",
@@ -788,12 +800,30 @@ fn mount_dmg_readonly(dmg_path: &Path, work_dir: &Path) -> Result<DmgMountGuard,
         ])
         .arg(&mnt)
         .arg(dmg_path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("调用 hdiutil 挂载 DMG 失败：{e}"))?;
+        // Force English prompts and disable interactive paging so DMGs with an
+        // embedded Software License Agreement accept `Y\n` non-interactively.
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("PAGER", "cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&mnt);
+            format!("调用 hdiutil 挂载 DMG 失败：{e}")
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Ignore BrokenPipe when mounting a DMG without an embedded SLA.
+        let _ = stdin.write_all(b"Y\n");
+    }
+    let out = child.wait_with_output().map_err(|e| {
+        let _ = fs::remove_dir_all(&mnt);
+        format!("等待 hdiutil 挂载 DMG 失败：{e}")
+    })?;
     if !out.status.success() {
         let _ = fs::remove_dir_all(&mnt);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stderr = clean_hdiutil_stderr(&String::from_utf8_lossy(&out.stderr));
         return Err(format!("挂载 DMG 失败：{stderr}"));
     }
     Ok(DmgMountGuard { mount_point: mnt })
@@ -1302,6 +1332,16 @@ mod tests {
         fs::write(&bin, script).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         app
+    }
+
+    #[test]
+    fn clean_hdiutil_stderr_strips_deprecation_warning() {
+        let raw = "hdiutil: WARNING: 'hdiutil attach ...' is deprecated. Please use 'diskutil image attach ...' instead.\nhdiutil: attach canceled\n";
+        assert_eq!(clean_hdiutil_stderr(raw), "hdiutil: attach canceled");
+        assert_eq!(
+            clean_hdiutil_stderr("hdiutil: WARNING: only warning\n"),
+            "hdiutil: WARNING: only warning"
+        );
     }
 
     #[test]
