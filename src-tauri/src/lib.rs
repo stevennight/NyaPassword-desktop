@@ -31,7 +31,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
-use crate::state::{lock_all, now_ms, show_main, AppState, EVENT_UPDATE};
+use crate::state::{hide_main, lock_all, now_ms, show_main, AppState, EVENT_UPDATE};
 
 use crate::platform::MINIMIZED_ARG;
 
@@ -162,6 +162,17 @@ pub fn run() {
 
             if !std::env::args().any(|a| a == MINIMIZED_ARG) {
                 show_main(app.handle());
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let main_visible = app
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !main_visible {
+                        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    }
+                }
             }
             background_update_check(app.handle().clone());
             start_services(app.handle().clone());
@@ -170,7 +181,10 @@ pub fn run() {
         .on_window_event(|window, event| {
             // the close button keeps the app running in the tray
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" || window.label() == quick::LABEL {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    hide_main(window.app_handle());
+                } else if window.label() == quick::LABEL {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -273,13 +287,16 @@ pub fn run() {
         .build(ctx)
         .expect("error while building the NyaPassword app");
 
-    app.run(|app, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app, event| match event {
+        RunEvent::Exit => {
             if let Some(st) = app.try_state::<AppState>() {
                 st.lock();
                 st.clipboard.clear_pending(st.platform);
             }
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_main(app),
+        _ => {}
     });
 }
 

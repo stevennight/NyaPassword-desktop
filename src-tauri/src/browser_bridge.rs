@@ -62,7 +62,7 @@ use crate::ipc::{self, Listener};
 use crate::platform::{TargetWindow, NATIVE_HOST_NAME};
 use crate::prompts::{Decision, PromptInfo};
 use crate::settings::Pairing;
-use crate::state::{now_ms, show_main, AppState, EVENT_UNLOCK_REQUEST};
+use crate::state::{hide_main, now_ms, show_main, AppState, EVENT_UNLOCK_REQUEST};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const UNLOCK_INFO: &[u8] = b"npw/browser-bridge/unlock/v1";
@@ -662,7 +662,7 @@ impl AppHost {
             st.platform.activate_window(t);
         }
         if !before.visible {
-            let _ = w.hide();
+            hide_main(&self.app);
         } else if before.minimized {
             let _ = w.minimize();
         }
