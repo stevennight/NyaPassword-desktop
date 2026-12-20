@@ -22,7 +22,7 @@ use crate::export;
 use crate::local_unlock::{self, Stale};
 use crate::platform::QuickError;
 use crate::quick_unlock;
-use crate::settings::{ExportSettings, Pairing};
+use crate::settings::{ExportSettings, Pairing, UpdateChannel};
 use crate::state::{now_ms, AppState, EVENT_EXPORT};
 use crate::updater;
 use crate::verify::{Verifier, VerifyOptions};
@@ -888,6 +888,7 @@ pub struct DesktopSettingsView {
     exporting: bool,
     autostart: bool,
     check_updates: bool,
+    update_channel: UpdateChannel,
     lock_on_session_lock: bool,
     ssh_agent: SshAgentView,
     quick_access: QuickAccessView,
@@ -923,11 +924,13 @@ pub struct BrowserBridgeView {
 
 fn settings_view(app: &AppHandle, state: &AppState) -> DesktopSettingsView {
     let s = state.settings();
+    let update_channel = s.effective_update_channel(updater::CURRENT);
     DesktopSettingsView {
         export: s.export,
         exporting: state.exporting.load(Ordering::SeqCst),
         autostart: state.platform.autostart_enabled(app),
         check_updates: s.check_updates,
+        update_channel,
         lock_on_session_lock: s.unlock.lock_on_session_lock,
         ssh_agent: SshAgentView {
             endpoint_setting: s.ssh_agent.endpoint,
@@ -1289,20 +1292,34 @@ pub async fn export_now(state: St<'_>, password: String) -> CmdResult<export::Ou
 }
 
 #[tauri::command]
+pub fn set_update_channel(
+    app: AppHandle,
+    state: St<'_>,
+    channel: UpdateChannel,
+) -> DesktopSettingsView {
+    state.update_settings(|s| s.update_channel = Some(channel));
+    settings_view(&app, &state)
+}
+
+#[tauri::command]
 pub async fn update_check(state: St<'_>) -> CmdResult<updater::UpdateCheck> {
-    let r = updater::check().await.map_err(BridgeError::invalid)?;
+    let channel = state.settings().effective_update_channel(updater::CURRENT);
+    let r = updater::check(channel)
+        .await
+        .map_err(BridgeError::invalid)?;
     state.update_settings(|s| s.last_update_check_at = now_ms());
     Ok(r)
 }
 
 #[tauri::command]
-pub async fn update_install(app: AppHandle, version: String) -> CmdResult<()> {
+pub async fn update_install(app: AppHandle, state: St<'_>, version: String) -> CmdResult<()> {
+    let channel = state.settings().effective_update_channel(updater::CURRENT);
     let dir = app
         .path()
         .app_cache_dir()
         .map_err(BridgeError::invalid)?
         .join("updates");
-    let path = updater::download(&version, &dir)
+    let path = updater::download(&version, channel, &dir)
         .await
         .map_err(BridgeError::invalid)?;
     updater::launch_installer(&path, &version).map_err(BridgeError::invalid)?;

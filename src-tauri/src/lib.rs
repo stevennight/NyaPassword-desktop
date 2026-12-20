@@ -261,6 +261,7 @@ pub fn run() {
             commands::desktop_info,
             commands::desktop_settings,
             commands::set_desktop_settings,
+            commands::set_update_channel,
             commands::set_autostart,
             commands::pick_export_folder,
             commands::export_now,
@@ -330,8 +331,9 @@ fn background_update_check(app: AppHandle) {
         if !s.check_updates || now_ms() - s.last_update_check_at < 24 * 60 * 60 * 1000 {
             return;
         }
+        let channel = s.effective_update_channel(updater::CURRENT);
         st.update_settings(|s| s.last_update_check_at = now_ms());
-        match updater::check().await {
+        match updater::check(channel).await {
             Ok(c) if c.latest.is_some() => {
                 let _ = app.emit(EVENT_UPDATE, c);
             }

@@ -20,6 +20,8 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::settings::UpdateChannel;
+
 /// `owner/repo`, from the release build (`github.repository`).
 pub const REPO: &str = match option_env!("NPW_UPDATE_REPO") {
     Some(r) => r,
@@ -46,6 +48,7 @@ pub struct UpdateCheck {
     pub can_install: bool,
     /// Why it cannot (empty when it can, or when there is nothing to install).
     pub reason: String,
+    pub channel: UpdateChannel,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,17 +154,60 @@ async fn get_limited(
     Ok(out)
 }
 
-async fn latest_release(client: &reqwest::Client) -> Result<Release, String> {
+fn parse_latest_release(body: &[u8], channel: UpdateChannel) -> Result<Release, String> {
+    match channel {
+        UpdateChannel::Stable => {
+            let r: Release =
+                serde_json::from_slice(body).map_err(|e| format!("发布信息无效：{e}"))?;
+            let v = release_version(&r)?;
+            if r.draft || r.prerelease || !v.pre.is_empty() {
+                return Err("最新发布是预发布版本".into());
+            }
+            Ok(r)
+        }
+        UpdateChannel::Beta => {
+            let list: Vec<Release> =
+                serde_json::from_slice(body).map_err(|e| format!("发布列表无效：{e}"))?;
+            select_release(list, UpdateChannel::Beta)
+        }
+    }
+}
+
+fn select_release(releases: Vec<Release>, channel: UpdateChannel) -> Result<Release, String> {
+    let mut best: Option<(Version, Release)> = None;
+    for r in releases {
+        if r.draft {
+            continue;
+        }
+        let Ok(v) = release_version(&r) else {
+            continue;
+        };
+        if channel == UpdateChannel::Stable && (r.prerelease || !v.pre.is_empty()) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(cur, _)| v > *cur) {
+            best = Some((v, r));
+        }
+    }
+    best.map(|(_, r)| r)
+        .ok_or_else(|| "没有找到可用发布".to_string())
+}
+
+async fn latest_release(
+    client: &reqwest::Client,
+    channel: UpdateChannel,
+) -> Result<Release, String> {
     if !valid_repo(REPO) {
         return Err("更新仓库配置无效".into());
     }
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let url = match channel {
+        UpdateChannel::Stable => format!("https://api.github.com/repos/{REPO}/releases/latest"),
+        UpdateChannel::Beta => {
+            format!("https://api.github.com/repos/{REPO}/releases?per_page=30")
+        }
+    };
     let body = get_limited(client, &url, "application/vnd.github+json", MAX_METADATA).await?;
-    let r: Release = serde_json::from_slice(&body).map_err(|e| format!("发布信息无效：{e}"))?;
-    if r.draft || r.prerelease {
-        return Err("最新发布是预发布版本".into());
-    }
-    Ok(r)
+    parse_latest_release(&body, channel)
 }
 
 fn release_version(r: &Release) -> Result<Version, String> {
@@ -178,9 +224,9 @@ fn is_newer(latest: &Version, current: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub async fn check() -> Result<UpdateCheck, String> {
+pub async fn check(channel: UpdateChannel) -> Result<UpdateCheck, String> {
     let client = http()?;
-    let r = latest_release(&client).await?;
+    let r = latest_release(&client, channel).await?;
     let v = release_version(&r)?;
     let newer = is_newer(&v, CURRENT);
     let blocker = install_blocker();
@@ -195,18 +241,23 @@ pub async fn check() -> Result<UpdateCheck, String> {
         } else {
             String::new()
         },
+        channel,
     })
 }
 
 /// Downloads and verifies the installer of `version` (must still be the latest
-/// release) into `dir`; returns its path.
-pub async fn download(version: &str, dir: &Path) -> Result<PathBuf, String> {
+/// release on `channel`) into `dir`; returns its path.
+pub async fn download(
+    version: &str,
+    channel: UpdateChannel,
+    dir: &Path,
+) -> Result<PathBuf, String> {
     if let Some(b) = install_blocker() {
         return Err(b);
     }
     let pubkey = PUBKEY.unwrap_or_default();
     let client = http()?;
-    let r = latest_release(&client).await?;
+    let r = latest_release(&client, channel).await?;
     let v = release_version(&r)?;
     if v.to_string() != version || !is_newer(&v, CURRENT) {
         return Err("最新版本已变化，请重新检查更新".into());
@@ -641,5 +692,76 @@ mod tests {
         assert_eq!(st.step, "正在替换应用程序…");
         assert!(!st.done);
         assert!(st.ok);
+    }
+
+    #[test]
+    fn stable_channel_rejects_draft_and_prerelease() {
+        let ok = br#"{"tag_name":"v0.2.0","html_url":"https://github.com/example/NyaPassword-desktop/releases/tag/v0.2.0","draft":false,"prerelease":false,"assets":[]}"#;
+        let r = parse_latest_release(ok, UpdateChannel::Stable).unwrap();
+        assert_eq!(r.tag_name, "v0.2.0");
+
+        let pre_flag = br#"{"tag_name":"v0.2.0","html_url":"https://example.com","draft":false,"prerelease":true,"assets":[]}"#;
+        assert!(parse_latest_release(pre_flag, UpdateChannel::Stable).is_err());
+
+        let pre_tag = br#"{"tag_name":"v0.2.0-beta.1","html_url":"https://example.com","draft":false,"prerelease":false,"assets":[]}"#;
+        assert!(parse_latest_release(pre_tag, UpdateChannel::Stable).is_err());
+
+        let draft = br#"{"tag_name":"v0.2.0","html_url":"https://example.com","draft":true,"prerelease":false,"assets":[]}"#;
+        assert!(parse_latest_release(draft, UpdateChannel::Stable).is_err());
+    }
+
+    #[test]
+    fn beta_channel_picks_highest_non_draft_semver() {
+        let list = br#"[
+            {"tag_name":"v0.1.20-beta.2","html_url":"https://example.com/b2","draft":false,"prerelease":true,"assets":[]},
+            {"tag_name":"v0.1.20-beta.10","html_url":"https://example.com/b10","draft":false,"prerelease":true,"assets":[
+                {"name":"NyaPassword_0.1.20-beta.10_macos_arm64.dmg","browser_download_url":"https://github.com/example/NyaPassword-desktop/releases/download/v0.1.20-beta.10/NyaPassword_0.1.20-beta.10_macos_arm64.dmg","size":10}
+            ]},
+            {"tag_name":"v0.2.0-beta.1","html_url":"https://example.com/draft","draft":true,"prerelease":true,"assets":[]},
+            {"tag_name":"not-semver","html_url":"https://example.com/bad","draft":false,"prerelease":false,"assets":[]},
+            {"tag_name":"v0.1.19","html_url":"https://example.com/s19","draft":false,"prerelease":false,"assets":[]}
+        ]"#;
+        let r = parse_latest_release(list, UpdateChannel::Beta).unwrap();
+        assert_eq!(r.tag_name, "v0.1.20-beta.10");
+        assert!(is_newer(&release_version(&r).unwrap(), "0.1.20-beta.2"));
+        assert!(is_newer(&release_version(&r).unwrap(), "0.1.19"));
+        assert!(!is_newer(&release_version(&r).unwrap(), "0.1.20"));
+
+        // Stable release beats its own prereleases on the Beta channel too.
+        let with_stable = br#"[
+            {"tag_name":"v0.1.20-beta.10","html_url":"https://example.com/b10","draft":false,"prerelease":true,"assets":[]},
+            {"tag_name":"v0.1.20","html_url":"https://example.com/s20","draft":false,"prerelease":false,"assets":[]}
+        ]"#;
+        let r2 = parse_latest_release(with_stable, UpdateChannel::Beta).unwrap();
+        assert_eq!(r2.tag_name, "v0.1.20");
+        assert!(is_newer(&release_version(&r2).unwrap(), "0.1.20-beta.10"));
+
+        // Empty or draft-only lists fail cleanly.
+        assert!(parse_latest_release(br#"[]"#, UpdateChannel::Beta).is_err());
+        assert!(parse_latest_release(
+            br#"[{"tag_name":"v0.1.20","html_url":"https://example.com","draft":true,"prerelease":false,"assets":[]}]"#,
+            UpdateChannel::Beta
+        )
+        .is_err());
+
+        // Beta installer names include the prerelease suffix.
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            assert_eq!(
+                installer_name("0.1.20-beta.1").unwrap(),
+                "NyaPassword_0.1.20-beta.1_x64-setup.exe"
+            );
+        }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(
+                installer_name("0.1.20-beta.1").unwrap(),
+                "NyaPassword_0.1.20-beta.1_macos_arm64.dmg"
+            );
+        }
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            assert_eq!(
+                installer_name("0.1.20-beta.1").unwrap(),
+                "NyaPassword_0.1.20-beta.1_macos_x64.dmg"
+            );
+        }
     }
 }

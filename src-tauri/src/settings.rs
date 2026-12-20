@@ -7,6 +7,25 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "settings.json";
 
+/// Preferred release track for the in-app updater.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    /// Smart default when the user has not explicitly picked a channel:
+    /// prerelease builds default to `Beta`, stable builds to `Stable`.
+    pub fn default_for_version(version: &str) -> Self {
+        match semver::Version::parse(version.trim().trim_start_matches('v')) {
+            Ok(v) if !v.pre.is_empty() => Self::Beta,
+            _ => Self::Stable,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -17,6 +36,9 @@ pub struct Settings {
     pub unlock: UnlockSettings,
     /// Check GitHub Releases for a new version once a day.
     pub check_updates: bool,
+    /// Explicit update channel preference; `None` falls back to smart default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<UpdateChannel>,
     pub last_update_check_at: i64,
     pub ssh_agent: SshAgentSettings,
     pub quick_access: QuickAccessSettings,
@@ -29,6 +51,7 @@ impl Default for Settings {
             export: ExportSettings::default(),
             unlock: UnlockSettings::default(),
             check_updates: true,
+            update_channel: None,
             last_update_check_at: 0,
             ssh_agent: SshAgentSettings::default(),
             quick_access: QuickAccessSettings::default(),
@@ -165,6 +188,13 @@ impl Settings {
         let json = serde_json::to_vec_pretty(self).expect("serializable");
         write_atomic(&dir.join(FILE), &json)
     }
+
+    /// Effective update channel: explicit user choice when persisted, otherwise
+    /// derived from `current_version`.
+    pub fn effective_update_channel(&self, current_version: &str) -> UpdateChannel {
+        self.update_channel
+            .unwrap_or_else(|| UpdateChannel::default_for_version(current_version))
+    }
 }
 
 /// Writes through a temporary file and a rename, so a crash never leaves half a file.
@@ -231,5 +261,57 @@ mod tests {
             "Ctrl+Shift+Space"
         );
         assert!(crate::quick::parse_shortcut(DEFAULT_SHORTCUT).is_ok());
+    }
+
+    #[test]
+    fn update_channel_defaults_and_persists() {
+        assert_eq!(
+            UpdateChannel::default_for_version("0.1.20"),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            UpdateChannel::default_for_version("0.1.20-beta.1"),
+            UpdateChannel::Beta
+        );
+        assert_eq!(
+            UpdateChannel::default_for_version("v0.2.0-rc.1"),
+            UpdateChannel::Beta
+        );
+        assert_eq!(
+            UpdateChannel::default_for_version("not-a-version"),
+            UpdateChannel::Stable
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        assert_eq!(s.update_channel, None);
+        assert_eq!(s.effective_update_channel("0.1.20"), UpdateChannel::Stable);
+        assert_eq!(
+            s.effective_update_channel("0.1.20-beta.1"),
+            UpdateChannel::Beta
+        );
+        s.save(dir.path()).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(!raw.contains("update_channel"));
+
+        // Explicit choice overrides smart default even on prerelease or stable builds.
+        s.update_channel = Some(UpdateChannel::Stable);
+        assert_eq!(
+            s.effective_update_channel("0.1.20-beta.1"),
+            UpdateChannel::Stable
+        );
+        s.save(dir.path()).unwrap();
+        assert_eq!(
+            Settings::load(dir.path()).update_channel,
+            Some(UpdateChannel::Stable)
+        );
+
+        s.update_channel = Some(UpdateChannel::Beta);
+        assert_eq!(s.effective_update_channel("0.1.20"), UpdateChannel::Beta);
+        s.save(dir.path()).unwrap();
+        assert_eq!(
+            Settings::load(dir.path()).update_channel,
+            Some(UpdateChannel::Beta)
+        );
     }
 }
